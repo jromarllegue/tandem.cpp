@@ -1,3 +1,67 @@
+name: Build Portable tandem.cpp (Windows CUDA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: 'NVIDIA GPU architecture (86 = RTX 30, 89 = RTX 40, 120 = RTX 50)'
+        required: true
+        type: choice
+        default: '120'
+        options:
+          - '86'
+          - '89'
+          - '120'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile llama-server (CUDA 13.4, sm_${{ inputs.cuda_arch }})
+    runs-on: windows-2022
+
+    steps:
+      - name: Check out tandem.cpp patch
+        uses: actions/checkout@v4
+
+      - name: Check out pinned llama.cpp source and apply patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = (Get-Content BASE_COMMIT -Raw).Trim()
+          git clone --filter=blob:none --no-checkout https://github.com/ggml-org/llama.cpp tandem
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to clone llama.cpp.' }
+
+          # Set LF checkout behavior before materializing the upstream files.
+          git -C tandem config core.autocrlf false
+          git -C tandem config core.eol lf
+          git -C tandem checkout --detach $base
+          if ($LASTEXITCODE -ne 0) { throw "Failed to check out pinned llama.cpp commit $base." }
+
+          # Windows checkout may convert tandem.patch to CRLF, breaking exact hunk matches.
+          # Use a temporary LF copy without changing the patch in your fork.
+          $patchSource = Join-Path $env:GITHUB_WORKSPACE 'tandem.patch'
+          $patchFile = Join-Path $env:RUNNER_TEMP 'tandem-lf.patch'
+          $patchText = [System.IO.File]::ReadAllText($patchSource)
+          $patchText = $patchText.Replace("`r`n", "`n").Replace("`r", "`n")
+          [System.IO.File]::WriteAllText($patchFile, $patchText, [System.Text.UTF8Encoding]::new($false))
+
+          $checkedOut = (git -C tandem rev-parse --short HEAD).Trim()
+          Write-Host "Upstream llama.cpp commit: $checkedOut"
+          Write-Host 'Applying tandem.patch with normalized LF line endings.'
+          git -C tandem apply --check --verbose $patchFile
+          if ($LASTEXITCODE -ne 0) { throw 'The normalized patch still does not apply to BASE_COMMIT. Check the patch and commit in this fork.' }
+          git -C tandem apply $patchFile
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to apply normalized tandem.patch.' }
+          Write-Host "Patched llama.cpp at $base"
+
+      - name: Install CUDA Toolkit 13.4
+        uses: ./tandem/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.4'
+          cuda_arch: x64
+
       - name: Install Ninja if needed
         shell: pwsh
         run: |
